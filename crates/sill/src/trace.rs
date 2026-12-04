@@ -7,7 +7,7 @@
 //! write are ignored, so tracing never changes what the shell prints or the code it
 //! returns.
 
-use std::ffi::OsString;
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,36 +16,67 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 const MILLIS_PER_DAY: i64 = 86_400_000;
 const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
 const TRACE_BACKUPS: usize = 3;
+const MAX_ID_CHARS: usize = 128;
 
 /// An invocation being traced, from [`start`] to [`TraceSession::finish`].
 #[derive(Debug)]
 pub struct TraceSession {
-    path: OsString,
+    path: PathBuf,
     pid: u32,
     started: Instant,
 }
 
+/// The agent session that owns an invocation, when the environment names one. `agent_path`
+/// lists the agent ids nested below the session, outermost first; it is empty for a
+/// top-level session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Identity {
+    agent: &'static str,
+    session_id: String,
+    agent_path: Vec<String>,
+}
+
 /// Starts tracing when `SILL_TRACE` names a file, and appends the `start` record.
+///
+/// When the environment names an agent session, the trace goes to the session's folder under
+/// the logs root instead (see [`routed_path`]). Without one, `SILL_TRACE` is used as given.
 ///
 /// Returns `None` when `SILL_TRACE` is unset or empty; nothing is written then.
 ///
 /// # Errors
 ///
-/// Does not fail. A file that cannot be opened or written is skipped silently.
+/// Does not fail. A file or directory that cannot be created or written is skipped silently.
 ///
 /// # Panics
 ///
 /// Does not panic.
 pub fn start() -> Option<TraceSession> {
-    let path = std::env::var_os("SILL_TRACE").filter(|p| !p.is_empty())?;
-    let args: Vec<String> =
-        std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
-    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let session = TraceSession { path, pid: std::process::id(), started: Instant::now() };
+    let configured = std::env::var_os("SILL_TRACE").filter(|p| !p.is_empty())?;
+    let routed = identity_from_env()
+        .and_then(|identity| routed_path(Path::new(&configured), &identity).map(|p| (p, identity)));
+    let (path, identity) = match routed {
+        Some((path, identity)) => (path, Some(identity)),
+        None => (PathBuf::from(configured), None),
+    };
+    let args: Vec<String> = std::env::args_os()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    let cwd = std::env::current_dir()
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let session = TraceSession {
+        path,
+        pid: std::process::id(),
+        started: Instant::now(),
+    };
+    if let Some(dir) = session.path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     session.rotate_on_start();
     let argv: Vec<String> = args.iter().map(|a| json_string(a)).collect();
+    let identity_fields = identity.map(|id| identity_fields(&id)).unwrap_or_default();
     session.append(&format!(
-        "{{\"pid\":{},\"cwd\":{},\"argv\":[{}],\"ts\":{},\"event\":\"start\"}}\n",
+        "{{\"pid\":{},\"cwd\":{},\"argv\":[{}],\"ts\":{}{identity_fields},\"event\":\"start\"}}\n",
         session.pid,
         json_string(&cwd),
         argv.join(","),
@@ -54,13 +85,123 @@ pub fn start() -> Option<TraceSession> {
     Some(session)
 }
 
+/// Reads the agent session from the environment.
+///
+/// Claude's session is `CLAUDE_CODE_SESSION_ID`. Codex's session is `CODEX_SESSION_ID` (the
+/// root session); a `CODEX_THREAD_ID` that differs from it is the innermost agent segment.
+/// Without a session id there is no identity. `SILL_AGENT_PATH` adds segments below the
+/// session. `SILL_PARENT_SESSION_ID` is a one-segment alias: it names the root, and the native
+/// session becomes the segment below it.
+fn identity_from_env() -> Option<Identity> {
+    let env_id = |name: &str| std::env::var(name).ok().and_then(|v| sanitize_id(&v));
+    let (agent, session_id, mut agent_path) =
+        if let Some(session) = env_id("CLAUDE_CODE_SESSION_ID") {
+            ("claude", session, Vec::new())
+        } else {
+            let root = env_id("CODEX_SESSION_ID")?;
+            let thread = env_id("CODEX_THREAD_ID").filter(|thread| *thread != root);
+            ("codex", root, thread.into_iter().collect())
+        };
+    if let Some(parent) = env_id("SILL_PARENT_SESSION_ID").filter(|p| *p != session_id) {
+        agent_path.insert(0, session_id);
+        agent_path.extend(agent_path_from_env());
+        return Some(Identity {
+            agent,
+            session_id: parent,
+            agent_path,
+        });
+    }
+    agent_path.extend(agent_path_from_env());
+    Some(Identity {
+        agent,
+        session_id,
+        agent_path,
+    })
+}
+
+/// The segments of `SILL_AGENT_PATH`, a `/`-separated chain of agent ids below the session.
+fn agent_path_from_env() -> Vec<String> {
+    std::env::var("SILL_AGENT_PATH")
+        .map(|raw| parse_agent_path(&raw))
+        .unwrap_or_default()
+}
+
+/// Splits a `/`-separated agent path. Each segment is sanitized, and segments that are empty
+/// or only dots (`.`, `..`) are dropped, so a path can never climb above its session.
+fn parse_agent_path(raw: &str) -> Vec<String> {
+    raw.split('/').filter_map(sanitize_id).collect()
+}
+
+/// Keeps `[A-Za-z0-9._-]` and maps every other character to `_`. Ids that are empty or only
+/// dots are rejected, so an id can never name the parent directory.
+fn sanitize_id(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .chars()
+        .take(MAX_ID_CHARS)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    (!clean.chars().all(|c| c == '.')).then_some(clean)
+}
+
+/// The per-session trace file, derived from `SILL_TRACE` = `<logs>/shell/sill/invocations.jsonl`:
+/// `<logs>/sessions/<agent>/<session>/shell/sill/invocations.jsonl`, or, for each agent
+/// segment `<seg>` of the path, `.../agents/<seg>` before `/shell/sill/...`.
+/// Returns `None` when `SILL_TRACE` does not have the ADR 0003 shape, so the flat file is used.
+fn routed_path(trace: &Path, identity: &Identity) -> Option<PathBuf> {
+    let sill_dir = trace.parent()?;
+    let shell_dir = sill_dir.parent()?;
+    let logs = shell_dir.parent()?;
+    if trace.file_name() != Some(OsStr::new("invocations.jsonl"))
+        || sill_dir.file_name() != Some(OsStr::new("sill"))
+        || shell_dir.file_name() != Some(OsStr::new("shell"))
+    {
+        return None;
+    }
+    let mut session_dir = logs
+        .join("sessions")
+        .join(identity.agent)
+        .join(&identity.session_id);
+    for segment in &identity.agent_path {
+        session_dir = session_dir.join("agents").join(segment);
+    }
+    Some(
+        session_dir
+            .join("shell")
+            .join("sill")
+            .join("invocations.jsonl"),
+    )
+}
+
+/// The optional identity fields of a `start` record, each with a leading comma.
+fn identity_fields(identity: &Identity) -> String {
+    let mut fields = format!(
+        ",\"agent\":{},\"session_id\":{}",
+        json_string(identity.agent),
+        json_string(&identity.session_id),
+    );
+    if !identity.agent_path.is_empty() {
+        let _ = write!(
+            fields,
+            ",\"agent_path\":{}",
+            json_string(&identity.agent_path.join("/")),
+        );
+    }
+    fields
+}
+
 impl TraceSession {
     /// Rotates an oversized trace before this process writes its start record.
     ///
     /// Errors are ignored just like trace append errors. Rotation happens only at start,
     /// keeping this process's start and exit records together when no other process races it.
     fn rotate_on_start(&self) {
-        let path = Path::new(&self.path);
+        let path = self.path.as_path();
         let Ok(metadata) = std::fs::metadata(path) else {
             return;
         };
@@ -107,7 +248,7 @@ impl TraceSession {
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open(Path::new(&self.path))
+            .open(&self.path)
         {
             let _ = file.write_all(line.as_bytes());
         }

@@ -192,7 +192,9 @@ A value you've already set is kept. All of these are visible with `env`.
 | `SILL_NO_ENV_DEFAULTS=1` | Turns the defaults above off, and English for sill's own messages too |
 | `LANG`, `LC_ALL`, `LC_MESSAGES` | A language other than English keeps sill's own messages in it |
 | `SILL_CONSOLE_CP` | The code page of the invisible console (default 65001, UTF-8) |
-| `SILL_TRACE=<file>` | Appends each invocation's arguments and working directory to the file, one JSON line each |
+| `SILL_TRACE=<file>` | Appends each invocation's arguments and working directory to the file, one JSON line each. With an agent session id, the file is routed to `sessions/<agent>/<session>/…/shell/sill/invocations.jsonl` (see ADR 0003 in the Oxide repository) |
+| `SILL_AGENT_PATH=<a>/<b>/…` | Agent ids nested below the session, outermost first. Each segment keeps `[A-Za-z0-9._-]`; empty, `.` and `..` segments are dropped. Adds `agents/<a>/agents/<b>/` to the trace path and an `agent_path` field to the record |
+| `SILL_PARENT_SESSION_ID=<id>` | One-segment alias: names the root session, with the native session as the segment below it |
 
 ## Known limits
 
