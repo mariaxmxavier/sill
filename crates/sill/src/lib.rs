@@ -20,7 +20,7 @@ pub fn run() {
         unsafe { std::env::remove_var(mcp::STATE_VAR) };
         brush_shell::session_state::save_on_exit(base.into());
     }
-    trace_invocation();
+    let trace = trace::start();
     if std::env::args_os().skip(1).eq(["--help"]) {
         // What sill is, before brush's option list: `--help` is where an agent that meets an
         // unknown shell looks first.
@@ -33,7 +33,7 @@ pub fn run() {
             brush_shell::productinfo::PRODUCT_VERSION,
             brush_shell::productinfo::PRODUCT_GIT_VERSION
         );
-        std::process::exit(0);
+        exit_traced(trace, 0);
     }
     #[cfg(windows)]
     {
@@ -44,6 +44,7 @@ pub fn run() {
         env_defaults::apply();
         let args: Vec<String> =
             std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+        posix_path::apply(&args);
         if let Some(note) = script_hint::hint(&args, |name| std::env::var(name).ok()) {
             eprintln!("{note}");
         }
@@ -52,7 +53,15 @@ pub fn run() {
         mcp::serve();
     }
 
-    brush_shell::entry::run();
+    exit_traced(trace, brush_shell::entry::run_to_exit_code());
+}
+
+/// Ends the process with `code`, after the `SILL_TRACE` exit record when tracing.
+fn exit_traced(trace: Option<trace::TraceSession>, code: i32) -> ! {
+    if let Some(trace) = trace {
+        trace.finish(code);
+    }
+    std::process::exit(code);
 }
 
 /// The start of `--help`: sill, its MCP server and its settings.
@@ -84,36 +93,10 @@ mod script_hint;
 
 mod mcp;
 
-/// `SILL_TRACE=<file>` appends each invocation's arguments and working directory to the
-/// file, one JSON line each: what a harness actually ran, after its own rewriting.
-fn trace_invocation() {
-    let Some(path) = std::env::var_os("SILL_TRACE").filter(|p| !p.is_empty()) else { return };
-    let args: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
-    let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-    let quote = |s: &str| {
-        let mut out = String::from('"');
-        for c in s.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-                c => out.push(c),
-            }
-        }
-        out.push('"');
-        out
-    };
-    let line = format!(
-        "{{\"pid\":{},\"cwd\":{},\"argv\":[{}]}}\n",
-        std::process::id(),
-        quote(&cwd),
-        args.iter().map(|a| quote(a)).collect::<Vec<_>>().join(",")
-    );
-    use std::io::Write as _;
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(line.as_bytes());
-    }
-}
+mod trace;
+
+#[cfg_attr(not(windows), allow(dead_code, reason = "used on Windows; tested everywhere"))]
+mod posix_path;
 
 /// Started without a console (Claude Code starts the shell detached), sill would give every
 /// console program it runs a new console of its own, each with a window: one flashing up

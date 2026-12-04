@@ -65,6 +65,14 @@ impl CommandLineArgs {
 
 /// Main entry point for the `brush` shell.
 pub fn run() {
+    std::process::exit(run_to_exit_code());
+}
+
+/// Runs the `brush` shell like [`run`], but returns the exit code instead of exiting, so the
+/// caller can act before the process ends (sill's `SILL_TRACE` exit record). The caller is
+/// expected to exit with the returned code right away: the Tokio runtime is leaked rather
+/// than shut down, exactly as when [`run`] exits the process.
+pub fn run_to_exit_code() -> i32 {
     //
     // Install the bundled-command registry so it's available both for
     // bundled dispatch (handled next) and for builtin shim registration
@@ -79,7 +87,7 @@ pub fn run() {
     // hot path for in-binary coreutils invocations.
     //
     if let Some(code) = bundled::maybe_dispatch() {
-        std::process::exit(code);
+        return code;
     }
 
     //
@@ -112,7 +120,7 @@ pub fn run() {
                 _ => 2,
             };
 
-            std::process::exit(exit_code);
+            return exit_code;
         }
     };
 
@@ -126,10 +134,13 @@ pub fn run() {
 
     let Ok(runtime) = builder.enable_all().build() else {
         tracing::error!("error: failed to create Tokio runtime");
-        std::process::exit(1);
+        return 1;
     };
 
     let result = runtime.block_on(run_async(&args, parsed_args));
+    // Not shut down: dropping the runtime would wait for blocking tasks (a pending stdin
+    // read), which exiting the process never did.
+    std::mem::forget(runtime);
 
     let exit_code = match result {
         Ok(code) => code,
@@ -139,7 +150,7 @@ pub fn run() {
         }
     };
 
-    std::process::exit(i32::from(exit_code));
+    i32::from(exit_code)
 }
 
 /// Installs panic handlers to report our panic and cleanly exit on panic.
