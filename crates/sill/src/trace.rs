@@ -10,10 +10,12 @@
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const MILLIS_PER_DAY: i64 = 86_400_000;
+const MAX_TRACE_BYTES: u64 = 5 * 1024 * 1024;
+const TRACE_BACKUPS: usize = 3;
 
 /// An invocation being traced, from [`start`] to [`TraceSession::finish`].
 #[derive(Debug)]
@@ -40,6 +42,7 @@ pub fn start() -> Option<TraceSession> {
         std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
     let cwd = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     let session = TraceSession { path, pid: std::process::id(), started: Instant::now() };
+    session.rotate_on_start();
     let argv: Vec<String> = args.iter().map(|a| json_string(a)).collect();
     session.append(&format!(
         "{{\"pid\":{},\"cwd\":{},\"argv\":[{}],\"ts\":{},\"event\":\"start\"}}\n",
@@ -52,6 +55,34 @@ pub fn start() -> Option<TraceSession> {
 }
 
 impl TraceSession {
+    /// Rotates an oversized trace before this process writes its start record.
+    ///
+    /// Errors are ignored just like trace append errors. Rotation happens only at start,
+    /// keeping this process's start and exit records together when no other process races it.
+    fn rotate_on_start(&self) {
+        let path = Path::new(&self.path);
+        let Ok(metadata) = std::fs::metadata(path) else {
+            return;
+        };
+        if !metadata.is_file() || metadata.len() < MAX_TRACE_BYTES || TRACE_BACKUPS == 0 {
+            return;
+        }
+        for index in (1..TRACE_BACKUPS).rev() {
+            let source = rotated_path(path, index);
+            if !source.exists() {
+                continue;
+            }
+            let destination = rotated_path(path, index + 1);
+            if destination.exists() && std::fs::remove_file(&destination).is_err() {
+                return;
+            }
+            if std::fs::rename(source, destination).is_err() {
+                return;
+            }
+        }
+        let _ = std::fs::rename(path, rotated_path(path, 1));
+    }
+
     /// Appends the `exit` record: the code the shell returns, and the time since
     /// [`start`] measured on a monotonic clock.
     ///
@@ -73,12 +104,20 @@ impl TraceSession {
 
     /// Appends one line to the trace file, creating it if needed.
     fn append(&self, line: &str) {
-        if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(Path::new(&self.path))
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(Path::new(&self.path))
         {
             let _ = file.write_all(line.as_bytes());
         }
     }
+}
+
+fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".{index}"));
+    PathBuf::from(name)
 }
 
 /// A JSON string literal: quotes and backslashes escaped, control characters as `\u00XX`.
@@ -155,12 +194,18 @@ mod tests {
 
     #[test]
     fn last_moment_of_leap_day_2024() {
-        assert_eq!(format_rfc3339(1_709_251_199_999), "2024-02-29T23:59:59.999Z");
+        assert_eq!(
+            format_rfc3339(1_709_251_199_999),
+            "2024-02-29T23:59:59.999Z"
+        );
     }
 
     #[test]
     fn start_of_2026_12_04() {
-        assert_eq!(format_rfc3339(1_796_342_400_000), "2026-12-04T00:00:00.000Z");
+        assert_eq!(
+            format_rfc3339(1_796_342_400_000),
+            "2026-12-04T00:00:00.000Z"
+        );
     }
 
     #[test]

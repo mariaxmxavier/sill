@@ -28,7 +28,9 @@ fn sill(args: &[&str], trace: Option<&Path>) -> Output {
 /// The trace file's records, one JSON object per line.
 fn records(path: &Path) -> Vec<Value> {
     let text = std::fs::read_to_string(path).expect("read trace file");
-    text.lines().map(|l| serde_json::from_str(l).expect("each line is JSON")).collect()
+    text.lines()
+        .map(|l| serde_json::from_str(l).expect("each line is JSON"))
+        .collect()
 }
 
 /// The keys of a JSON object, in the order they were written.
@@ -98,7 +100,12 @@ fn start_record_has_every_field_in_order() {
     assert_eq!(start["event"], "start");
     assert!(start["pid"].as_u64().is_some_and(|p| p > 0));
     assert!(start["cwd"].as_str().is_some_and(|c| !c.is_empty()));
-    let argv: Vec<&str> = start["argv"].as_array().unwrap().iter().map(|a| a.as_str().unwrap()).collect();
+    let argv: Vec<&str> = start["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
     assert_eq!(&argv[1..], ["--norc", "--noprofile", "-c", "true"]);
     let ts = start["ts"].as_str().unwrap();
     assert!(is_rfc3339_ms_utc(ts), "ts {ts:?}");
@@ -112,7 +119,10 @@ fn exit_record_matches_pid_and_exit_code() {
     let text = std::fs::read_to_string(&path).unwrap();
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
-    assert_eq!(keys(lines[1]), ["ts", "pid", "event", "exit_code", "duration_ms"]);
+    assert_eq!(
+        keys(lines[1]),
+        ["ts", "pid", "event", "exit_code", "duration_ms"]
+    );
     let recs = records(&path);
     let (start, exit) = (&recs[0], &recs[1]);
     assert_eq!(exit["event"], "exit");
@@ -141,7 +151,10 @@ fn duration_covers_the_command() {
     // `sleep` is a bundled tool: sill runs itself for it, and that run is traced as well.
     let recs = records(&path);
     let pid = &recs[0]["pid"];
-    let exit = recs.iter().find(|r| r["event"] == "exit" && &r["pid"] == pid).expect("exit");
+    let exit = recs
+        .iter()
+        .find(|r| r["event"] == "exit" && &r["pid"] == pid)
+        .expect("exit");
     assert_eq!(exit["exit_code"], 0);
     let ms = exit["duration_ms"].as_u64().unwrap();
     assert!(ms >= 1000, "duration_ms {ms}");
@@ -166,14 +179,20 @@ fn old_fields_keep_their_form() {
     let dir = trace_path("old-cwd").with_extension("");
     std::fs::create_dir_all(&dir).unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sill"));
-    cmd.args(["--norc", "--noprofile", "-c", "true"]).current_dir(&dir).env("SILL_TRACE", &path);
+    cmd.args(["--norc", "--noprofile", "-c", "true"])
+        .current_dir(&dir)
+        .env("SILL_TRACE", &path);
     assert_eq!(cmd.output().unwrap().status.code(), Some(0));
     let text = std::fs::read_to_string(&path).unwrap();
     let line = text.lines().next().unwrap();
     let start = &records(&path)[0];
     let quote = |s: &str| serde_json::to_string(s).unwrap();
-    let argv: Vec<String> =
-        start["argv"].as_array().unwrap().iter().map(|a| quote(a.as_str().unwrap())).collect();
+    let argv: Vec<String> = start["argv"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| quote(a.as_str().unwrap()))
+        .collect();
     let old = format!(
         "{{\"pid\":{},\"cwd\":{},\"argv\":[{}]",
         start["pid"],
@@ -192,7 +211,8 @@ fn unset_or_empty_writes_nothing() {
     assert!(!path.exists());
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sill"));
-    cmd.args(["--norc", "--noprofile", "-c", "exit 4"]).env("SILL_TRACE", "");
+    cmd.args(["--norc", "--noprofile", "-c", "exit 4"])
+        .env("SILL_TRACE", "");
     assert_eq!(cmd.output().unwrap().status.code(), Some(4));
 }
 
@@ -217,6 +237,57 @@ fn arguments_are_escaped_as_json() {
     assert!(text.contains(r#"q\"uote \\back héllo 日本"#), "{text}");
     let start = &records(&path)[0];
     assert_eq!(start["argv"].as_array().unwrap().last().unwrap(), script);
+}
+
+#[test]
+fn oversized_trace_rotates_on_start_and_retains_three_backups() {
+    let path = trace_path("rotate");
+    let old = vec![b'x'; 5 * 1024 * 1024];
+    std::fs::write(&path, &old).unwrap();
+    std::fs::write(path.with_extension("jsonl.1"), "backup1").unwrap();
+    std::fs::write(path.with_extension("jsonl.2"), "backup2").unwrap();
+    std::fs::write(path.with_extension("jsonl.3"), "backup3").unwrap();
+
+    let out = sill(&["--norc", "--noprofile", "-c", "true"], Some(&path));
+
+    assert_eq!(out.status.code(), Some(0));
+    let rotated = std::fs::read(path.with_extension("jsonl.1")).unwrap();
+    assert_eq!(rotated.len(), old.len());
+    assert!(rotated.iter().all(|byte| *byte == b'x'));
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("jsonl.2")).unwrap(),
+        "backup1"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.with_extension("jsonl.3")).unwrap(),
+        "backup2"
+    );
+    assert!(!path.with_extension("jsonl.4").exists());
+    assert_eq!(records(&path).len(), 2);
+}
+
+#[test]
+fn rotation_failure_keeps_trace_writes_and_exit_outcome() {
+    let path = trace_path("rotate-failure");
+    let mut old = vec![b'x'; 5 * 1024 * 1024];
+    old.push(b'\n');
+    std::fs::write(&path, old).unwrap();
+    std::fs::write(path.with_extension("jsonl.2"), "older").unwrap();
+    std::fs::create_dir(path.with_extension("jsonl.3")).unwrap();
+
+    let out = sill(&["--norc", "--noprofile", "-c", "exit 7"], Some(&path));
+
+    assert_eq!(out.status.code(), Some(7));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .skip(1)
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["event"], "start");
+    assert_eq!(events[1]["event"], "exit");
+    assert_eq!(events[1]["exit_code"], 7);
 }
 
 #[test]
