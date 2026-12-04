@@ -1,0 +1,48 @@
+Oxide changes to Sill (branch oxide/main)
+==========================================
+
+The MIT License below applies ONLY to the changes Oxide made on branch
+oxide/main of this repository. It does not apply to any other code.
+
+Covered by the MIT License below (Oxide changes):
+
+- crates/sill/src/trace.rs
+- crates/sill/src/posix_path.rs
+- crates/sill/tests/trace.rs
+- crates/sill/tests/posix_path.rs
+- Oxide's modifications to crates/sill/src/lib.rs
+- Oxide's modifications to third_party/brush/brush-shell/src/entry.rs
+
+Not covered:
+
+- Upstream Sill code (lemonadesaltbagel/sill) carries no license grant from
+  its author. It is NOT covered by this file, and no license is granted
+  to it here. Only the upstream author can license that code.
+- Notices for third_party components are unchanged. Their licenses and
+  notices remain in effect as they were upstream.
+
+No existing LICENSE or NOTICE file is modified by this file.
+
+-------------------------------------------------------------------------------
+
+MIT License
+
+Copyright (c) 2026 Oxide contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
